@@ -3,6 +3,7 @@ import json
 import logging
 import secrets
 import sqlite3
+import time
 from typing import Any, Dict, List, Optional
 from app.config import settings
 
@@ -16,14 +17,22 @@ except ImportError:
     RealDictCursor = None
 
 
-# Set when the configured Postgres is unreachable at startup (e.g. a paused free-tier
-# Supabase project). The app then serves from local SQLite instead of crashing on boot.
-_pg_unavailable = False
+# When the configured Postgres is unreachable (e.g. a paused free-tier Supabase project),
+# the app serves from local SQLite and retries Postgres after this many seconds, so it
+# switches back by itself once the database is restored, with no restart needed.
+PG_RETRY_SECONDS = 120
+_pg_retry_at = 0.0
+
+
+def _mark_pg_unavailable(exc: Exception):
+    global _pg_retry_at
+    _pg_retry_at = time.monotonic() + PG_RETRY_SECONDS
+    logger.error("Postgres unreachable, using SQLite for %ss: %s", PG_RETRY_SECONDS, exc)
 
 
 def is_postgres_enabled() -> bool:
-    """Returns True if a permanent cloud PostgreSQL DATABASE_URL is configured and reachable."""
-    if _pg_unavailable:
+    """Returns True if a permanent cloud PostgreSQL DATABASE_URL is configured and not in back-off."""
+    if time.monotonic() < _pg_retry_at:
         return False
     url = (settings.DATABASE_URL or "").strip()
     return bool(url and (url.startswith("postgres://") or url.startswith("postgresql://")))
@@ -43,17 +52,21 @@ class _DBSession:
     Automatically translates `?` parameter placeholders to `%s` when using PostgreSQL.
     """
 
-    def __init__(self):
-        self.is_pg = is_postgres_enabled()
+    def __init__(self, force_sqlite: bool = False):
+        self.is_pg = (not force_sqlite) and is_postgres_enabled()
         if self.is_pg:
             if psycopg2 is None:
                 raise RuntimeError("psycopg2-binary is required when DATABASE_URL is set.")
-            self.conn = psycopg2.connect(
-                _normalize_pg_url(settings.DATABASE_URL.strip()),
-                cursor_factory=RealDictCursor,
-                connect_timeout=8,
-            )
-        else:
+            try:
+                self.conn = psycopg2.connect(
+                    _normalize_pg_url(settings.DATABASE_URL.strip()),
+                    cursor_factory=RealDictCursor,
+                    connect_timeout=5,
+                )
+            except Exception as exc:
+                _mark_pg_unavailable(exc)
+                self.is_pg = False
+        if not self.is_pg:
             self.conn = sqlite3.connect(settings.SQLITE_DB_PATH)
             self.conn.row_factory = sqlite3.Row
         self.cursor = self.conn.cursor()
@@ -96,24 +109,22 @@ def init_database():
     Creates tables on Postgres when reachable; otherwise logs the error and falls back to
     local SQLite so the API still boots (uvicorn exits with status 3 if startup raises).
     """
-    global _pg_unavailable
     if is_postgres_enabled():
         try:
             _init_tables()
-            return
         except Exception as exc:
-            logger.error("Postgres unreachable at startup, falling back to SQLite: %s", exc)
-            _pg_unavailable = True
-    _init_tables()
+            _mark_pg_unavailable(exc)
+    # Always prepare the SQLite fallback so it is ready whenever Postgres is unreachable.
+    _init_tables(force_sqlite=True)
 
 
-def _init_tables():
+def _init_tables(force_sqlite: bool = False):
     """
     Initializes permanent tables for discrete Users (Google + Email Auth), per-user scan tracking,
     0-token Commit-SHA cache, and global telemetry counters.
     Works seamlessly on both Cloud PostgreSQL (`DATABASE_URL`) and local SQLite.
     """
-    with _DBSession() as db:
+    with _DBSession(force_sqlite=force_sqlite) as db:
         if db.is_pg:
             db.execute(
                 """
