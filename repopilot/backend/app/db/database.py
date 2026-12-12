@@ -1,9 +1,12 @@
-﻿import hashlib
+import hashlib
 import json
+import logging
 import secrets
 import sqlite3
 from typing import Any, Dict, List, Optional
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 try:
     import psycopg2
@@ -13,8 +16,15 @@ except ImportError:
     RealDictCursor = None
 
 
+# Set when the configured Postgres is unreachable at startup (e.g. a paused free-tier
+# Supabase project). The app then serves from local SQLite instead of crashing on boot.
+_pg_unavailable = False
+
+
 def is_postgres_enabled() -> bool:
-    """Returns True if a permanent cloud PostgreSQL DATABASE_URL is configured."""
+    """Returns True if a permanent cloud PostgreSQL DATABASE_URL is configured and reachable."""
+    if _pg_unavailable:
+        return False
     url = (settings.DATABASE_URL or "").strip()
     return bool(url and (url.startswith("postgres://") or url.startswith("postgresql://")))
 
@@ -41,6 +51,7 @@ class _DBSession:
             self.conn = psycopg2.connect(
                 _normalize_pg_url(settings.DATABASE_URL.strip()),
                 cursor_factory=RealDictCursor,
+                connect_timeout=8,
             )
         else:
             self.conn = sqlite3.connect(settings.SQLITE_DB_PATH)
@@ -81,6 +92,22 @@ class _DBSession:
 
 
 def init_database():
+    """
+    Creates tables on Postgres when reachable; otherwise logs the error and falls back to
+    local SQLite so the API still boots (uvicorn exits with status 3 if startup raises).
+    """
+    global _pg_unavailable
+    if is_postgres_enabled():
+        try:
+            _init_tables()
+            return
+        except Exception as exc:
+            logger.error("Postgres unreachable at startup, falling back to SQLite: %s", exc)
+            _pg_unavailable = True
+    _init_tables()
+
+
+def _init_tables():
     """
     Initializes permanent tables for discrete Users (Google + Email Auth), per-user scan tracking,
     0-token Commit-SHA cache, and global telemetry counters.
